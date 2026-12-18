@@ -445,6 +445,41 @@ The session-start digest separately prints an "Public commitments awaiting deliv
 `FM_PF_RETRY_BACKOFF_SECS` (default 900) sets the next-attempt time recorded with a retryable delivery error.
 See [verification/public-followup.md](verification/public-followup.md) for the current maintainer evidence behind the restart end-to-end and the relay-disabled zero-overhead guarantee.
 
+## Telegram (.env)
+
+This is a separate, self-hosted channel - it is NOT Relay (the section above) and shares none of its machinery: no pairing dashboard, no hosted broker, no `FMX_` variables.
+It talks directly to `api.telegram.org` using a bot token the captain creates and controls.
+
+To turn it on:
+
+1. Message [@BotFather](https://t.me/BotFather) on Telegram and run `/newbot` to create a bot; it returns a bot token shaped like `123456:AAAA...`.
+2. Send the new bot any message from the Telegram account that should be allowed to use this channel.
+3. Call `GET https://api.telegram.org/bot<token>/getUpdates` once (a browser or `curl` is enough) and read `result[0].message.from.id` for the allowed sender's numeric user id, and `result[0].message.chat.id` for the chat id to use as the home channel (for a private DM these are the same number).
+4. Add all three to this firstmate home's gitignored `.env`:
+   ```
+   TELEGRAM_BOT_TOKEN=123456:AAAA...
+   TELEGRAM_ALLOWED_USERS=<numeric id>[,<numeric id>...]
+   TELEGRAM_HOME_CHANNEL=<numeric chat id>
+   ```
+5. Arm the incoming side: `bin/fm-procevent-telegram.sh arm`.
+
+`TELEGRAM_ALLOWED_USERS` is a real security boundary: `bin/fm-procevent-telegram.sh poll` silently drops any update from a sender not in that list before it is ever captured, so an empty list is refused at `arm` time rather than accepting messages from anyone.
+Multiple allowed senders are comma- or whitespace-separated.
+
+Incoming messages ride firstmate's generic process-to-event runner (see "Process-to-event sources" below): `bin/fm-procevent-telegram.sh poll <source-id>` wraps Telegram's own native long-poll (`GET getUpdates?timeout=<N>&offset=<N>`), which blocks server-side, so it fits the runner's contract of blocking in a child process rather than firstmate's foreground turn.
+A captured update publishes an ordinary `check: procevent telegram <source-id> <sequence>` wake; the `telegram-respond` skill owns reading and acting on it.
+The very first poll after `arm` discovers and silently acknowledges whatever Telegram already had queued, so turning the channel on does not resurface old messages as if they just arrived.
+This adapter never classifies a captured batch as the source's end: `bin/fm-procevent-telegram.sh terminal` always keeps it armed, and the runner's own reconcile cycle restarts the long-poll after every completed call.
+
+Outgoing messages go through `bin/fm-telegram-send.sh`, which defaults to `TELEGRAM_HOME_CHANNEL` when no chat id is given: `--text` posts `sendMessage` with `parse_mode=Markdown`, `--photo <path>` posts `sendPhoto`, and `--document <path>` posts `sendDocument`.
+`bin/fm-telegram-fetch.sh <file-id> <dest-path>` downloads the bytes behind a captured photo or document's `file_id` (resolved through `getFile`) for a reply that needs to look at an inbound attachment.
+Every call is bounded (15-60 seconds depending on the operation) and uses curl's default verified TLS; none of these scripts ever disable certificate verification.
+
+Current limits: text and images (photo or document) only.
+No news, scraping, or summarization pipeline - that is a possible separate later feature, not built here.
+No webhook mode - long-poll only, so no public HTTPS endpoint is needed.
+No multi-chat broadcast or group management beyond the one home channel and the allowed-sender filter.
+
 ## Process-to-event sources (state/procevent)
 
 A long-polling external process is registered as a *source* through its adapter, whose header and `--help` own the commands and flags.
