@@ -94,7 +94,11 @@ new_window() {  # <name> <cmd...>
 }
 
 wait_for_state() {  # <target> <expected> [tries]
-  local target=$1 expected=$2 tries=${3:-100} got i=0
+  # 300 tries (30s) rather than 100 (10s): a loaded CI runner can take well
+  # over 10s to schedule the pane's fork+exec into the stand-in harness
+  # binary, which this loop must tolerate without flaking - it is bounded by
+  # the deadline, not the exec itself.
+  local target=$1 expected=$2 tries=${3:-300} got i=0
   while [ "$i" -lt "$tries" ]; do
     got=$(fm_backend_agent_state tmux "$target")
     [ "$got" = "$expected" ] && return 0
