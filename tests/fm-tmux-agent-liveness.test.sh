@@ -93,17 +93,19 @@ new_window() {  # <name> <cmd...>
     || fail "could not create window $name"
 }
 
-wait_for_state() {  # <target> <expected> [tries]
-  # 300 tries (30s) rather than 100 (10s): a loaded CI runner can take well
-  # over 10s to schedule the pane's fork+exec into the stand-in harness
-  # binary, which this loop must tolerate without flaking - it is bounded by
-  # the deadline, not the exec itself.
-  local target=$1 expected=$2 tries=${3:-300} got i=0
-  while [ "$i" -lt "$tries" ]; do
+wait_for_state() {  # <target> <expected> [deadline_seconds]
+  # A wall-clock deadline rather than a fixed iteration count: each
+  # fm_backend_agent_state call forks several tmux/ps processes, and on a
+  # loaded CI runner that per-check cost itself can balloon well past the
+  # 0.1s sleep between checks, so counting iterations silently shrinks the
+  # real time budget exactly when the runner is slowest. 60s real time
+  # tolerates that regardless of how expensive each check turns out to be.
+  local target=$1 expected=$2 deadline=${3:-60} got start=$SECONDS
+  while :; do
     got=$(fm_backend_agent_state tmux "$target")
     [ "$got" = "$expected" ] && return 0
+    [ $((SECONDS - start)) -ge "$deadline" ] && break
     sleep 0.1
-    i=$((i + 1))
   done
   printf 'last verdict for %s was %s (expected %s); title=%s comms=[%s]\n' \
     "$target" "${got:-<none>}" "$expected" \
