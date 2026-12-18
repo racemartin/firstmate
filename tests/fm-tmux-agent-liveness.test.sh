@@ -66,6 +66,14 @@ ln -s "$SLEEP_BIN" "$LAB/bin/amuse"
 ln -s "$SLEEP_BIN" "$LAB/bin/muse-binary"
 ln -s "$SLEEP_BIN" "$LAB/bin/muse-bind"
 
+# tmux's own new-window exits 0 even when its pane's command fails to exec
+# (verified empirically: a missing target still reports success and simply
+# never creates the window), so an unusable symlink here would otherwise
+# surface 60s later as a baffling "window never appeared" rather than here,
+# at the moment the broken link was actually made.
+[ -x "$LAB/bin/claude-link" ] \
+  || fail "SLEEP_BIN ('$SLEEP_BIN') did not resolve to an executable file; every harness-binary symlink in this test depends on it"
+
 # A launcher whose own process identity is a bare shell, running the harness as
 # a child in the same foreground process group - the shape the real Pi Launcher
 # path takes, and the one where trusting a single name source can produce a
@@ -86,20 +94,44 @@ fm_backend_source tmux || fail "fm_backend_source tmux failed"
 
 # Run the pane's process DIRECTLY as the window command rather than typing into
 # a shell, so no case depends on interactive shell readiness.
+#
+# `new-window` exits 0 as soon as the request is dispatched, even when the
+# pane's command fails to exec entirely (verified empirically: a target that
+# does not exist still yields exit 0 and no window) - remain-on-exit does not
+# help either, since that only keeps a pane that started and then exited, not
+# one that never started. The exit code alone is therefore not proof the
+# window exists, so this confirms membership in `list-windows` itself, with a
+# few retries to absorb a slow/loaded tmux server, and fails loudly with the
+# create command's own stderr when it still never appears - never a silent
+# 60s wait for a window that will never exist.
 new_window() {  # <name> <cmd...>
-  local name=$1
+  local name=$1 tries err
   shift
-  "$REAL_TMUX" -L "$SOCKET" new-window -d -t "$SESSION:" -n "$name" -c "$LAB/wt" -- "$@" \
-    || fail "could not create window $name"
+  err=$("$REAL_TMUX" -L "$SOCKET" new-window -d -t "$SESSION:" -n "$name" -c "$LAB/wt" -- "$@" 2>&1) \
+    || fail "could not create window $name: $err"
+  tries=0
+  while [ "$tries" -lt 50 ]; do
+    "$REAL_TMUX" -L "$SOCKET" list-windows -t "$SESSION" -F '#{window_name}' 2>/dev/null \
+      | grep -Fqx "$name" && return 0
+    sleep 0.1
+    tries=$((tries + 1))
+  done
+  fail "window $name never appeared after new-window reported success (create stderr: ${err:-<none>})"
 }
 
-wait_for_state() {  # <target> <expected> [tries]
-  local target=$1 expected=$2 tries=${3:-100} got i=0
-  while [ "$i" -lt "$tries" ]; do
+wait_for_state() {  # <target> <expected> [deadline_seconds]
+  # A wall-clock deadline rather than a fixed iteration count: each
+  # fm_backend_agent_state call forks several tmux/ps processes, and on a
+  # loaded CI runner that per-check cost itself can balloon well past the
+  # 0.1s sleep between checks, so counting iterations silently shrinks the
+  # real time budget exactly when the runner is slowest. 60s real time
+  # tolerates that regardless of how expensive each check turns out to be.
+  local target=$1 expected=$2 deadline=${3:-60} got start=$SECONDS
+  while :; do
     got=$(fm_backend_agent_state tmux "$target")
     [ "$got" = "$expected" ] && return 0
+    [ $((SECONDS - start)) -ge "$deadline" ] && break
     sleep 0.1
-    i=$((i + 1))
   done
   printf 'last verdict for %s was %s (expected %s); title=%s comms=[%s]\n' \
     "$target" "${got:-<none>}" "$expected" \
