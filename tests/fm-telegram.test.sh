@@ -27,7 +27,8 @@ JQ_DIR=$(command -v jq 2>/dev/null) && JQ_DIR=$(dirname "$JQ_DIR") || JQ_DIR=
 # vars (FAKE_TG_CODE, FAKE_TG_BODY) and every call is appended to
 # FAKE_TG_LOG when set, so a test can assert exactly what was sent without the
 # real network. Recognizes -G/--data-urlencode (the adapter's getUpdates GET)
-# and -F (the sender's multipart POSTs), and intentionally has no case for
+# and -F/--form-string (the sender's multipart POSTs), and intentionally has
+# no case for
 # -k/--insecure: real curl would reject an unknown flag, and this stub simply
 # ignores one, so a test that asserts tls_flags is empty is checking the
 # caller never passed it, not that this stub would have refused it.
@@ -45,7 +46,7 @@ while [ $# -gt 0 ]; do
     -sS|-s|-G) shift ;;
     -k|--insecure) tls_flags="$tls_flags $1"; shift ;;
     --data-urlencode) q+=("$2"); shift 2 ;;
-    -F) f+=("$2"); method=POST; shift 2 ;;
+    -F|--form-string) f+=("$2"); method=POST; shift 2 ;;
     http://*|https://*) url=$1; shift ;;
     *) shift ;;
   esac
@@ -153,6 +154,13 @@ expect_code 0 "$code" "ordinary prose with an unpaired Markdown character must n
   || fail "expected Markdown on exactly the first attempt, dropped on the retry"
 pass "a Markdown entity-parse error is retried once as plain text instead of failing the message"
 
+LOG="$TMP_ROOT/send-at-char.log"; rm -f "$LOG"
+out=$(FAKE_TG_LOG="$LOG" FAKE_TG_BODY='{"ok":true,"result":{"message_id":78}}' \
+  send "$SEND_HOME" --text '@captain <see this'); code=$?
+expect_code 0 "$code" "text starting with @ or < must not be treated as a curl file-upload directive"
+assert_grep "f:text=@captain <see this" "$LOG" "the literal @/< text reaches the form body unchanged"
+pass "a message starting with @ or < sends successfully instead of a false transport failure"
+
 LOG="$TMP_ROOT/send-chatid.log"; rm -f "$LOG"
 FAKE_TG_LOG="$LOG" send "$SEND_HOME" --chat-id 999 --text hi >/dev/null
 assert_grep "f:chat_id=999" "$LOG" "--chat-id overrides TELEGRAM_HOME_CHANNEL"
@@ -168,6 +176,13 @@ assert_grep "url=https://api.telegram.org/bottok1/sendPhoto" "$LOG" "--photo pos
 assert_grep "f:photo=@$IMG" "$LOG" "the photo field carries the local file path"
 assert_grep "f:caption=a pic" "$LOG" "the caption reaches the form body"
 pass "a photo send posts sendPhoto with the file and caption"
+
+LOG="$TMP_ROOT/send-photo-at-caption.log"; rm -f "$LOG"
+out=$(FAKE_TG_LOG="$LOG" FAKE_TG_BODY='{"ok":true,"result":{"message_id":78}}' \
+  send "$SEND_HOME" --photo "$IMG" --caption "@mention <this"); code=$?
+expect_code 0 "$code" "a caption starting with @ or < must not be treated as a curl file-upload directive"
+assert_grep "f:caption=@mention <this" "$LOG" "the literal @/< caption reaches the form body unchanged"
+pass "a caption starting with @ or < sends successfully instead of a false transport failure"
 
 LOG="$TMP_ROOT/send-doc.log"; rm -f "$LOG"
 out=$(FAKE_TG_LOG="$LOG" FAKE_TG_BODY='{"ok":true,"result":{"message_id":79}}' \

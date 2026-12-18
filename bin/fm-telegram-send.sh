@@ -117,8 +117,8 @@ if [ -n "$PHOTO" ] || [ -n "$DOCUMENT" ]; then
     METHOD=sendDocument
   fi
   [ -f "$FILE_ARG" ] || die "file does not exist: $FILE_ARG"
-  CURL_ARGS=(-F "chat_id=$CHAT_ID" -F "$FIELD=@$FILE_ARG")
-  [ -n "$CAPTION" ] && CURL_ARGS+=(-F "caption=$CAPTION")
+  CURL_ARGS=(--form-string "chat_id=$CHAT_ID" -F "$FIELD=@$FILE_ARG")
+  [ -n "$CAPTION" ] && CURL_ARGS+=(--form-string "caption=$CAPTION")
   CODE=$(fmt_call "$TIMEOUT" "$BODY_FILE" "${CURL_ARGS[@]}" "$(fmt_api_url "$METHOD")")
 else
   if [ -n "$TEXT_FILE" ]; then
@@ -129,7 +129,7 @@ else
   fi
   [ -n "$TEXT" ] || die "message text is empty"
   CODE=$(fmt_call "$TIMEOUT" "$BODY_FILE" \
-    -F "chat_id=$CHAT_ID" -F "text=$TEXT" -F "parse_mode=Markdown" \
+    --form-string "chat_id=$CHAT_ID" --form-string "text=$TEXT" -F "parse_mode=Markdown" \
     "$(fmt_api_url sendMessage)")
   # Plain prose routinely contains an unpaired Markdown special character (an
   # underscore in an identifier, a stray asterisk) that Telegram's Markdown
@@ -141,7 +141,7 @@ else
     case "$DESC" in
       *"can't parse entities"*)
         CODE=$(fmt_call "$TIMEOUT" "$BODY_FILE" \
-          -F "chat_id=$CHAT_ID" -F "text=$TEXT" \
+          --form-string "chat_id=$CHAT_ID" --form-string "text=$TEXT" \
           "$(fmt_api_url sendMessage)")
         ;;
     esac
