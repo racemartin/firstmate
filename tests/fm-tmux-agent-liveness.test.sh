@@ -293,7 +293,11 @@ pass "tmux liveness: an idle shell pane classifies dead"
 
 new_window background bash -c "set -m; '$LAB/bin/claude-link' 900 & printf '%s\n' \"\$!\" > '$LAB/bg.pid'; exec /bin/sh"
 bg_pid=
-for _ in $(seq 1 100); do
+bg_start=$SECONDS
+# A wall-clock deadline rather than a fixed iteration count, matching
+# wait_for_state above: this still waits on a real pane's shell to schedule
+# and run on a loaded CI runner, not just a local stat call.
+while [ $((SECONDS - bg_start)) -lt 30 ]; do
   [ -s "$LAB/bg.pid" ] && bg_pid=$(cat "$LAB/bg.pid") && break
   sleep 0.1
 done
@@ -351,15 +355,18 @@ cursor_screen() {  # <composer-text> <ghost 0|1>
 }
 
 open_composer_pane() {  # <window> <binary> <composer-text> <ghost 0|1>
-  local window=$1 binary=$2 text=$3 ghost=$4
+  local window=$1 binary=$2 text=$3 ghost=$4 start=$SECONDS
   new_window "$window" bash -c "$(declare -f cursor_screen); LAB='$LAB'; cursor_screen '$text' '$ghost'; exec '$binary' 900"
-  local i=0
-  while [ "$i" -lt 100 ]; do
+  # A wall-clock deadline rather than a fixed iteration count, matching
+  # wait_for_state above: each capture-pane call forks a real tmux client, and
+  # that per-check cost can balloon on a loaded CI runner exactly when the
+  # fixed budget is tightest. 30s real time tolerates that regardless of how
+  # expensive each check turns out to be.
+  while [ $((SECONDS - start)) -lt 30 ]; do
     case "$("$REAL_TMUX" -L "$SOCKET" capture-pane -p -t "$SESSION:$window" 2>/dev/null)" in
       *"$text"*) return 0 ;;
     esac
     sleep 0.1
-    i=$((i + 1))
   done
   fail "pane $window never rendered its composer"
 }
