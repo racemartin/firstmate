@@ -101,7 +101,16 @@ fm_backend_source tmux || fail "fm_backend_source tmux failed"
 # case at the end of this file would also degrade. Keeping the dead pane
 # around instead turns that race into an observable #{pane_dead}, which
 # new_window checks below and retries past.
-"$REAL_TMUX" -L "$SOCKET" set-option -t "$SESSION" remain-on-exit on \
+#
+# This must be set with -g (global), not `-t "$SESSION"`: a window option set
+# on a session target only ever lands on that session's CURRENT window at the
+# time of the call (here, "idle", the only window that exists yet) - verified
+# empirically, every window created afterward silently falls back to the
+# server default (off) and is destroyed outright on process exit rather than
+# left dead, reproducing exactly the CI failure this guards against. -g is
+# still scoped to this test's own private, throwaway server socket, so it
+# cannot affect anything outside this test.
+"$REAL_TMUX" -L "$SOCKET" set-option -g remain-on-exit on \
   || fail "could not enable remain-on-exit for diagnostics"
 
 # Run the pane's process DIRECTLY as the window command rather than typing into
