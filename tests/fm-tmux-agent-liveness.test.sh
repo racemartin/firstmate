@@ -298,8 +298,29 @@ fi
 
 # --- neither source names a harness: no invented agent ----------------------
 
-new_window unknown bash -c "exec -a 2.1.220 '$LAB/bin/notaharness' 900"
-wait_for_state "$SESSION:unknown" ambiguous \
+# A bare `exec -a` replacement is a single execve() with no fork, so it is not
+# the slow-scheduling race new_window already retries past at creation time
+# (see the remain-on-exit comment above) - but the same class of CI hiccup can
+# still stall the replacement itself and let the pane's single-shot command
+# exit before ever taking on its intended identity, which reverts
+# #{pane_current_command} to the launching shell's own name (`bash`, "shell")
+# with no foreground group left to override it, misreading as `dead` instead
+# of `ambiguous`. Recreating the window on that exact readback, rather than on
+# every other unexpected verdict, keeps this a targeted retry of the one
+# observed transient rather than a blanket retry of a genuine classifier
+# regression.
+unknown_ambiguous=0
+for _ in 1 2 3; do
+  new_window unknown bash -c "exec -a 2.1.220 '$LAB/bin/notaharness' 900"
+  if wait_for_state "$SESSION:unknown" ambiguous; then
+    unknown_ambiguous=1
+    break
+  fi
+  [ "$(fm_backend_tmux_current_command "$SESSION:unknown")" = bash ] \
+    || fail "a foreground process no name source attributes must stay ambiguous"
+  "$REAL_TMUX" -L "$SOCKET" kill-window -t "$SESSION:unknown" >/dev/null 2>&1 || true
+done
+[ "$unknown_ambiguous" -eq 1 ] \
   || fail "a foreground process no name source attributes must stay ambiguous"
 pass "tmux liveness: a process neither name source attributes stays ambiguous rather than inventing an agent"
 
