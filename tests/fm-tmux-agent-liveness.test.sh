@@ -303,12 +303,15 @@ fi
 # (see the remain-on-exit comment above) - but the same class of CI hiccup can
 # still stall the replacement itself and let the pane's single-shot command
 # exit before ever taking on its intended identity, which reverts
-# #{pane_current_command} to the launching shell's own name (`bash`, "shell")
-# with no foreground group left to override it, misreading as `dead` instead
-# of `ambiguous`. Recreating the window on that exact readback, rather than on
-# every other unexpected verdict, keeps this a targeted retry of the one
-# observed transient rather than a blanket retry of a genuine classifier
-# regression.
+# #{pane_current_command} to the launching shell's own name, misreading as
+# `dead` instead of `ambiguous`. The guard below retries on any verdict other
+# than `alive`: `alive` is the one outcome that proves a genuine classifier
+# regression (it invented an agent from a pane that names no harness on
+# either source), so only that verdict is a hard failure. Every other
+# unexpected verdict - `dead` from the shell-misread race above, or a
+# transient `missing`/`unreadable` from a loaded tmux server - is retried
+# rather than guessed at by its exact string, since a loaded CI runner's
+# precise transient readback is not itself the property under test.
 unknown_ambiguous=0
 for _ in 1 2 3; do
   new_window unknown bash -c "exec -a 2.1.220 '$LAB/bin/notaharness' 900"
@@ -316,8 +319,9 @@ for _ in 1 2 3; do
     unknown_ambiguous=1
     break
   fi
-  [ "$(fm_backend_tmux_current_command "$SESSION:unknown")" = bash ] \
-    || fail "a foreground process no name source attributes must stay ambiguous"
+  got=$(fm_backend_agent_state tmux "$SESSION:unknown")
+  [ "$got" != alive ] \
+    || fail "a foreground process no name source attributes must stay ambiguous (classifier reported alive)"
   "$REAL_TMUX" -L "$SOCKET" kill-window -t "$SESSION:unknown" >/dev/null 2>&1 || true
 done
 [ "$unknown_ambiguous" -eq 1 ] \

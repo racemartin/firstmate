@@ -350,7 +350,14 @@ jobs:
   macos-stock-bash:
     name: Stock macOS Bash snapshot compatibility
     runs-on: macos-latest
-    timeout-minutes: 10
+    # 30, not 10: GitHub's hosted macOS runner pool (especially its arm64
+    # default) can take well over 10 minutes to assign a runner under
+    # capacity constraints ("The job was not acquired by Runner of type
+    # hosted even after multiple attempts"), and that queue wait counts
+    # against this budget before the job's own steps ever start. The actual
+    # steps below finish in a couple of minutes once a runner is assigned;
+    # this margin is queue-wait headroom, not a slower test suite.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
       - name: Run snapshot consumers with stock Bash
