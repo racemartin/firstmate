@@ -92,31 +92,57 @@ fm_backend_source tmux || fail "fm_backend_source tmux failed"
 "$REAL_TMUX" -L "$SOCKET" new-session -d -s "$SESSION" -n idle -c "$LAB/wt" \
   || fail "could not start the private tmux server"
 
+# On a loaded CI runner, a freshly-spawned pane's command can occasionally get
+# reaped within milliseconds of starting (observed in CI as the "agent" window
+# existing for the create-time list-windows check below, then being gone for
+# the rest of the test: tmux closes a window outright once its only pane's
+# process exits). Without remain-on-exit that disappearance is silent and
+# indistinguishable from "never existed", so the deliberate "absent window"
+# case at the end of this file would also degrade. Keeping the dead pane
+# around instead turns that race into an observable #{pane_dead}, which
+# new_window checks below and retries past.
+"$REAL_TMUX" -L "$SOCKET" set-option -t "$SESSION" remain-on-exit on \
+  || fail "could not enable remain-on-exit for diagnostics"
+
 # Run the pane's process DIRECTLY as the window command rather than typing into
 # a shell, so no case depends on interactive shell readiness.
 #
 # `new-window` exits 0 as soon as the request is dispatched, even when the
 # pane's command fails to exec entirely (verified empirically: a target that
-# does not exist still yields exit 0 and no window) - remain-on-exit does not
-# help either, since that only keeps a pane that started and then exited, not
-# one that never started. The exit code alone is therefore not proof the
-# window exists, so this confirms membership in `list-windows` itself, with a
-# few retries to absorb a slow/loaded tmux server, and fails loudly with the
-# create command's own stderr when it still never appears - never a silent
-# 60s wait for a window that will never exist.
+# does not exist still yields exit 0 and no window). The exit code alone is
+# therefore not proof the window exists, so this confirms membership in
+# `list-windows` itself, with a few retries to absorb a slow/loaded tmux
+# server, and fails loudly with the create command's own stderr when it still
+# never appears - never a silent 60s wait for a window that will never exist.
+#
+# A second check then confirms the spawned command is still running right
+# after creation: remain-on-exit keeps a dead-on-arrival pane visible instead
+# of letting tmux silently drop the window (see above), so a transient
+# fork/exec hiccup under CI load is retried here, up front, rather than
+# surfacing 60s later as a baffling "missing" verdict once wait_for_state's
+# whole deadline is spent polling a window that is never coming back.
 new_window() {  # <name> <cmd...>
   local name=$1 tries err
   shift
-  err=$("$REAL_TMUX" -L "$SOCKET" new-window -d -t "$SESSION:" -n "$name" -c "$LAB/wt" -- "$@" 2>&1) \
-    || fail "could not create window $name: $err"
-  tries=0
-  while [ "$tries" -lt 50 ]; do
-    "$REAL_TMUX" -L "$SOCKET" list-windows -t "$SESSION" -F '#{window_name}' 2>/dev/null \
-      | grep -Fqx "$name" && return 0
-    sleep 0.1
-    tries=$((tries + 1))
+  for _ in 1 2 3; do
+    err=$("$REAL_TMUX" -L "$SOCKET" new-window -d -t "$SESSION:" -n "$name" -c "$LAB/wt" -- "$@" 2>&1) \
+      || fail "could not create window $name: $err"
+    tries=0
+    while [ "$tries" -lt 50 ]; do
+      "$REAL_TMUX" -L "$SOCKET" list-windows -t "$SESSION" -F '#{window_name}' 2>/dev/null \
+        | grep -Fqx "$name" && break
+      sleep 0.1
+      tries=$((tries + 1))
+    done
+    if [ "$tries" -ge 50 ]; then
+      fail "window $name never appeared after new-window reported success (create stderr: ${err:-<none>})"
+    fi
+    if [ "$("$REAL_TMUX" -L "$SOCKET" display-message -p -t "$SESSION:$name" '#{pane_dead}' 2>/dev/null)" = 0 ]; then
+      return 0
+    fi
+    "$REAL_TMUX" -L "$SOCKET" kill-window -t "$SESSION:$name" >/dev/null 2>&1 || true
   done
-  fail "window $name never appeared after new-window reported success (create stderr: ${err:-<none>})"
+  fail "window $name's spawned command exited immediately on every attempt (transient fork/exec failure under load, not a window-existence race)"
 }
 
 wait_for_state() {  # <target> <expected> [deadline_seconds]
