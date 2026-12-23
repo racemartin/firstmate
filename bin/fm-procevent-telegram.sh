@@ -35,7 +35,10 @@
 #            A photo or document block replaces the last two lines with
 #            `type: photo` / `type: document`, `file_id: <id>`, an optional
 #            `filename:` (document only), and `caption:` (the message's own
-#            caption field, may be empty).
+#            caption field, may be empty). An update that is none of
+#            text/photo/document (sticker, voice, video, location, etc.) is
+#            out of scope: its offset still advances but it is never captured
+#            and never produces a block.
 # terminal   Always exits 1: a Telegram long-poll source never ends on its
 #            own, so the generic runner never auto-retires it. Telegram
 #            retries forever through the runner's own reconcile cycle instead.
@@ -67,7 +70,7 @@ STATE="${FM_STATE_OVERRIDE:-$FM_HOME/state}"
 . "$SCRIPT_DIR/fm-telegram-lib.sh"
 
 die() { printf 'error: %s\n' "$1" >&2; exit 1; }
-usage() { sed -n '2,47p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() { sed -n '2,49p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2; }
 
 cmd_source_id() {
   fmt_load_config
@@ -161,23 +164,42 @@ cmd_poll() {
   # reported (see the header's OFFSET AND LOSS note).
   [ "$first_run" -eq 0 ] || exit 1
 
+  # fmt_sender_allowed is the one real security boundary for this channel: it
+  # alone decides which update_ids survive. jq below only formats the
+  # update_ids this loop already approved; it never makes the allow/deny call
+  # itself.
+  local pairs uid fid allowed_ids=()
+  pairs=$(jq -r '.result[] | select(.message != null) | "\(.update_id)\t\(.message.from.id)"' "$body_file" 2>/dev/null) || pairs=
+  if [ -n "$pairs" ]; then
+    while IFS=$'\t' read -r uid fid; do
+      [ -n "$uid" ] || continue
+      fmt_sender_allowed "$fid" && allowed_ids+=("$uid")
+    done <<< "$pairs"
+  fi
+  [ "${#allowed_ids[@]}" -gt 0 ] || exit 1
+
+  local allowed_ids_str
+  allowed_ids_str=$(printf '%s ' "${allowed_ids[@]}")
+
   local out
-  out=$(jq -r --arg allowed "$FMT_ALLOWED" '
-    ($allowed | split(" ") | map(select(length > 0))) as $ids
+  out=$(jq -r --arg allowed_ids "$allowed_ids_str" '
+    ($allowed_ids | split(" ") | map(select(length > 0))) as $uids
     | [
         .result[]
         | select(.message != null)
         | . as $u
+        | select($uids | index($u.update_id | tostring))
         | $u.message as $m
         | ($m.from.id | tostring) as $from
-        | select($ids | index($from))
         | (
             if (($m.photo // []) | length) > 0 then
               "update_id: \($u.update_id)\nfrom_id: \($from)\nfrom_username: \($m.from.username // "")\nchat_id: \($m.chat.id)\ntype: photo\nfile_id: \(($m.photo | last).file_id)\ncaption: \($m.caption // "")"
             elif ($m.document != null) then
               "update_id: \($u.update_id)\nfrom_id: \($from)\nfrom_username: \($m.from.username // "")\nchat_id: \($m.chat.id)\ntype: document\nfile_id: \($m.document.file_id)\nfilename: \($m.document.file_name // "")\ncaption: \($m.caption // "")"
+            elif ($m.text != null) then
+              "update_id: \($u.update_id)\nfrom_id: \($from)\nfrom_username: \($m.from.username // "")\nchat_id: \($m.chat.id)\ntype: text\ntext:\n\($m.text)"
             else
-              "update_id: \($u.update_id)\nfrom_id: \($from)\nfrom_username: \($m.from.username // "")\nchat_id: \($m.chat.id)\ntype: text\ntext:\n\($m.text // "")"
+              empty
             end
           )
       ]

@@ -328,6 +328,16 @@ assert_contains "$out" "file_id: doc-abc" "the document's file_id is captured"
 assert_contains "$out" "filename: notes.pdf" "the document's filename is captured"
 pass "a document update captures its file_id and filename"
 
+FAKE_TG_BODY='{"ok":true,"result":[
+  {"update_id":106,"message":{"message_id":7,"from":{"id":111,"username":"rafael"},"chat":{"id":111},"date":1,
+    "sticker":{"file_id":"sticker-abc","emoji":"up"}}}
+]}'
+out=$(FAKE_TG_BODY="$FAKE_TG_BODY" poll "$SID"); code=$?
+[ "$code" -ne 0 ] || fail "an unsupported update type (sticker) must never produce a wake: $out"
+[ -z "$out" ] || fail "an unsupported update type printed something: $out"
+[ "$(cat "$AD_HOME/state/$SID.telegram-offset")" = 107 ] || fail "offset must still advance past an unsupported update"
+pass "an unsupported update type from an allowed sender advances the offset but produces no spurious empty-text capture"
+
 out=$(FAKE_TG_CODE=401 FAKE_TG_BODY='{"ok":false,"description":"Unauthorized"}' poll "$SID"); code=$?
 expect_code 0 "$code" "the first occurrence of an auth error is surfaced as a wake-worthy line"
 assert_contains "$out" 401 "the surfaced error names the HTTP status"
