@@ -342,9 +342,26 @@ pass "tmux liveness: a process neither name source attributes stays ambiguous ra
 # The single-source classifier would read this pane as an idle shell and call
 # it dead - the one verdict that can start a duplicate agent on a live worktree.
 
+# new_window's own dead-on-arrival retry only guards the instant of creation.
+# The launcher's backgrounded child can still be reaped later, mid-wait, by
+# host-level memory pressure on a loaded CI runner (observed live: the
+# foreground group collapses to empty because `wait` returns and the
+# launcher's own leading shell exits right behind its reaped child, rather
+# than producing any ambiguous in-between verdict) - a transient host
+# condition, not a classifier defect, so this retries the same way
+# new_window already does for a dead-on-arrival pane, just checked again
+# after the wait too.
 new_window launcher "$LAB/bin/agent-launcher"
-wait_for_state "$SESSION:launcher" alive \
-  || fail "a launcher running a harness child must classify alive, never dead"
+launcher_tries=0
+while ! wait_for_state "$SESSION:launcher" alive; do
+  launcher_tries=$((launcher_tries + 1))
+  if [ "$launcher_tries" -ge 3 ] ||
+    [ "$("$REAL_TMUX" -L "$SOCKET" display-message -p -t "$SESSION:launcher" '#{pane_dead}' 2>/dev/null)" != 1 ]; then
+    fail "a launcher running a harness child must classify alive, never dead"
+  fi
+  kill_window launcher
+  new_window launcher "$LAB/bin/agent-launcher"
+done
 comms_classify_agent "$SESSION:launcher" \
   || fail "the launcher's harness child must be visible in the foreground process group"
 pass "tmux liveness: a launcher whose own identity reads as a bare shell classifies alive from its harness child"
