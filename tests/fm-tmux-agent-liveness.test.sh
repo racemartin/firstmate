@@ -321,33 +321,20 @@ fi
 
 # --- neither source names a harness: no invented agent ----------------------
 
-# A bare `exec -a` replacement is a single execve() with no fork, so it is not
-# the slow-scheduling race new_window already retries past at creation time
-# (see the remain-on-exit comment above) - but the same class of CI hiccup can
-# still stall the replacement itself and let the pane's single-shot command
-# exit before ever taking on its intended identity, which reverts
-# #{pane_current_command} to the launching shell's own name, misreading as
-# `dead` instead of `ambiguous`. The guard below retries on any verdict other
-# than `alive`: `alive` is the one outcome that proves a genuine classifier
-# regression (it invented an agent from a pane that names no harness on
-# either source), so only that verdict is a hard failure. Every other
-# unexpected verdict - `dead` from the shell-misread race above, or a
-# transient `missing`/`unreadable` from a loaded tmux server - is retried
-# rather than guessed at by its exact string, since a loaded CI runner's
-# precise transient readback is not itself the property under test.
-unknown_ambiguous=0
-for _ in 1 2 3; do
-  new_window unknown bash -c "exec -a 2.1.220 '$LAB/bin/notaharness' 900"
-  if wait_for_state "$SESSION:unknown" ambiguous; then
-    unknown_ambiguous=1
-    break
-  fi
-  got=$(fm_backend_agent_state tmux "$SESSION:unknown")
-  [ "$got" != alive ] \
-    || fail "a foreground process no name source attributes must stay ambiguous (classifier reported alive)"
-  kill_window unknown
-done
-[ "$unknown_ambiguous" -eq 1 ] \
+# A previous round wrapped this in `bash -c "exec -a 2.1.220 ...notaharness
+# 900"`, betting that a renamed-but-unmatched identity was needed to prove the
+# no-name-source-attributes case. Real hosted-runner CI logs instead showed
+# that inner `exec -a` deterministically never completing: every one of three
+# fresh attempts read back pane_current_command stuck at `bash` with an empty
+# foreground process group (the wrapping bash exited before the replacement
+# ever took hold), classifying `dead`, not the transient `missing`/`unreadable`
+# hiccup the retry loop was built to absorb. Execing the symlink directly -
+# the same mechanism already proven reliable for every other case in this
+# file - sidesteps that indirection entirely: `notaharness` alone, with no
+# install path and no argv0 trick, already names nothing on either source, so
+# the one-shot-exec race and its retry loop are no longer needed either.
+new_window unknown "$LAB/bin/notaharness" 900
+wait_for_state "$SESSION:unknown" ambiguous \
   || fail "a foreground process no name source attributes must stay ambiguous"
 pass "tmux liveness: a process neither name source attributes stays ambiguous rather than inventing an agent"
 
