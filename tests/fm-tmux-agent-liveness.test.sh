@@ -130,6 +130,29 @@ fm_backend_source tmux || fail "fm_backend_source tmux failed"
 # fork/exec hiccup under CI load is retried here, up front, rather than
 # surfacing 60s later as a baffling "missing" verdict once wait_for_state's
 # whole deadline is spent polling a window that is never coming back.
+# Kills <name> and waits for it to actually leave `list-windows` rather than
+# trusting a best-effort `kill-window` exit code: tmux allows two windows to
+# share a name, and once that happens its exact-name target lookup fails
+# outright ("can't find window: <name>") instead of picking either one - so a
+# kill that silently loses that race leaves a stale, dead window behind, and
+# the very next same-named create produces that duplicate. From then on every
+# read (display-message, ps-based probes) quietly resolves the ambiguous name
+# to the OLDER (stale, dead) window, not the fresh one just created, so a
+# well-intentioned retry keeps re-observing the same corpse forever. Failing
+# loudly here instead turns that into a clear diagnostic up front.
+kill_window() {  # <name>
+  local name=$1 tries=0
+  "$REAL_TMUX" -L "$SOCKET" kill-window -t "$SESSION:$name" >/dev/null 2>&1 || true
+  while "$REAL_TMUX" -L "$SOCKET" list-windows -t "$SESSION" -F '#{window_name}' 2>/dev/null \
+      | grep -Fqx "$name"; do
+    tries=$((tries + 1))
+    if [ "$tries" -ge 50 ]; then
+      fail "window $name still present after kill-window (a stale duplicate here would silently swallow the next retry)"
+    fi
+    sleep 0.1
+  done
+}
+
 new_window() {  # <name> <cmd...>
   local name=$1 tries err
   shift
@@ -149,7 +172,7 @@ new_window() {  # <name> <cmd...>
     if [ "$("$REAL_TMUX" -L "$SOCKET" display-message -p -t "$SESSION:$name" '#{pane_dead}' 2>/dev/null)" = 0 ]; then
       return 0
     fi
-    "$REAL_TMUX" -L "$SOCKET" kill-window -t "$SESSION:$name" >/dev/null 2>&1 || true
+    kill_window "$name"
   done
   fail "window $name's spawned command exited immediately on every attempt (transient fork/exec failure under load, not a window-existence race)"
 }
@@ -322,7 +345,7 @@ for _ in 1 2 3; do
   got=$(fm_backend_agent_state tmux "$SESSION:unknown")
   [ "$got" != alive ] \
     || fail "a foreground process no name source attributes must stay ambiguous (classifier reported alive)"
-  "$REAL_TMUX" -L "$SOCKET" kill-window -t "$SESSION:unknown" >/dev/null 2>&1 || true
+  kill_window unknown
 done
 [ "$unknown_ambiguous" -eq 1 ] \
   || fail "a foreground process no name source attributes must stay ambiguous"
