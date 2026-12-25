@@ -92,11 +92,36 @@ ln -s "$SLEEP_BIN" "$LAB/bin/muse-bind"
 # here means a single reaped child is a non-event: the loop relaunches within
 # the same foreground process group before the next sample, and the launcher
 # shell itself - never asked to exit - keeps the pane alive regardless.
+#
+# `set +m` is explicit, not decorative: POSIX only guarantees job control
+# (and the pgid-per-background-job split it implies) is OFF for a
+# non-interactive shell by convention, not by a portable, binding guarantee
+# this script can lean on across every /bin/sh this suite will ever run
+# under. The classifier's own foreground-group read
+# (fm_backend_tmux_foreground_comms) deliberately keys on
+# pgid == tty-foreground-pgid so a background process can never fake an
+# agent (see the dedicated background-process case below, which forces the
+# opposite with `set -m`) - which means the ONE thing this launcher must
+# never let drift is its child landing in a different process group than
+# the launcher's own. Forcing monitor mode off here removes that as a
+# variable instead of trusting whatever a given host's shell defaults to.
+#
+# The retry's own fork/exec is throttled with a short sleep rather than
+# spinning bare: if the child's fork or exec is ever the thing failing (not
+# the child dying after a successful start), an un-throttled respawn loop
+# retries as fast as the CPU allows - hundreds of thousands of attempts per
+# second - which is itself a sustained source of the same fork/exec
+# pressure it is reacting to, and can keep a transient shortage from ever
+# clearing for the rest of the test's deadline. The sleep is far below the
+# 0.1s sampling interval, so it costs nothing on the ordinary path where
+# the child simply keeps running.
 cat > "$LAB/bin/agent-launcher" <<SH
 #!/bin/sh
+set +m
 while :; do
   "$LAB/bin/pi" 900 &
   wait
+  sleep 0.02
 done
 SH
 chmod +x "$LAB/bin/agent-launcher"
@@ -211,6 +236,14 @@ wait_for_state() {  # <target> <expected> [deadline_seconds]
     "$target" "${got:-<none>}" "$expected" \
     "$(fm_backend_tmux_current_command "$target")" \
     "$(fm_backend_tmux_foreground_comms "$target" | tr '\n' ' ')" >&2
+  # The pane's own tty carries whatever its foreground shell wrote to
+  # stdout/stderr - in particular a `fork:`/`cannot fork`/`Cannot allocate
+  # memory` line from a failed background spawn, which the name-source
+  # diagnostics above cannot show since they only ever see the names of
+  # processes that DID start. Dumped only on an already-failing wait, so
+  # the ordinary passing path never pays for it.
+  printf 'pane capture for %s:\n%s\n' "$target" \
+    "$("$REAL_TMUX" -L "$SOCKET" capture-pane -p -t "$target" -S -20 2>&1)" >&2
   return 1
 }
 
