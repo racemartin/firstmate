@@ -494,7 +494,20 @@ pass "tmux liveness: an absent window classifies missing rather than inheriting 
 # shellcheck source=bin/fm-tmux-lib.sh
 . "$ROOT/bin/fm-tmux-lib.sh"
 
-ln -s "$SLEEP_BIN" "$LAB/bin/cursor-agent"
+# A thin shell-script stand-in, not a symlink: real hosted-CI evidence (the
+# "a pane whose foreground process is cursor-agent must be identified as
+# Cursor" case below, runs 51740003756 and 51753044804) shows this exact pane
+# going dead under the same uutils-coreutils argv[0] dispatch mismatch
+# documented on the `pi` stand-in above - the one every symlink in this file
+# is exposed to, now reproduced on this one instead. The wrapper sidesteps it
+# the same way: the kernel records the SCRIPT's own basename as the comm,
+# while the real sleep underneath keeps its own true name.
+cat > "$LAB/bin/cursor-agent" <<SH
+#!/bin/sh
+"$SLEEP_BIN" "\$@"
+:
+SH
+chmod +x "$LAB/bin/cursor-agent"
 ln -s "$SLEEP_BIN" "$LAB/bin/notcursor"
 
 # Cursor's real screen shape: a BARE composer row carrying its U+2192 glyph, two
