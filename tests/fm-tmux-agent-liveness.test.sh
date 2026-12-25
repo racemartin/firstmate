@@ -52,8 +52,28 @@ export PATH
 # and is killed on macOS arm64. The symlink name is what the kernel records as
 # the executable identity, which is exactly the signal under test.
 ln -s "$SLEEP_BIN" "$LAB/bin/claude-link"
-ln -s "$SLEEP_BIN" "$LAB/bin/pi"
 ln -s "$SLEEP_BIN" "$LAB/bin/notaharness"
+# `pi` is respawned thousands of times by the launcher's retry loop below
+# (real hosted-CI evidence: 2026-12-25 run 159885070536 logged "Security
+# violation: Requested utility `pi` does not match executable name:
+# /usr/lib/cargo/bin/coreutils/sleep" on every single attempt). Ubuntu's
+# `ubuntu-latest` runner image now ships uutils (Rust) coreutils as a
+# multicall binary carrying Ubuntu's own `require-utility-to-be-invoked-at-
+# matching-path` AppArmor-motivated patch, which refuses to run under an
+# argv[0] it does not recognize as its own real name - exactly what every
+# SYMLINK in this file does on purpose. A thin shell-script stand-in sidesteps
+# that dispatcher entirely: the kernel still records the SCRIPT's own
+# basename as the pane's foreground comm (ordinary shebang behavior, no
+# multicall involved), while the real sleep underneath is invoked by its own
+# true name as a plain child, so it never trips the identity check. The
+# trailing `:` keeps dash/bash from tail-call-optimizing the sole sleep
+# invocation into an `exec` that would overwrite this comm with "sleep".
+cat > "$LAB/bin/pi" <<SH
+#!/bin/sh
+"$SLEEP_BIN" "\$@"
+:
+SH
+chmod +x "$LAB/bin/pi"
 # muse's installed binary is muse-bin-<version>: the launcher execs it, so the
 # version is the LIVE process name and it changes on every auto-update. Unlike
 # Claude Code's version-named binary there is no `muse` path component to fall
