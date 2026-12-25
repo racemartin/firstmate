@@ -120,3 +120,7 @@ The shared no-mistakes gate refusal for fleet lifecycle entrypoints is summarize
 | `fm-public-followup-lib.sh` | Shared relay-activation gate, O(1) presence checks, and private transport paths for promised public replies |
 | `fm-public-followup.sh`  | Reconcile typed terminal work results into a public commitment and deliver its final reply once |
 | `fm-public-followup-emit.sh` | Report one typed terminal work result into the home that owes the public reply    |
+| `fm-telegram-lib.sh`     | Shared config, identity, and bounded-timeout HTTP helpers for the direct self-hosted Telegram channel (not Relay) |
+| `fm-procevent-telegram.sh` | Long-poll adapter capturing allowed-sender Telegram messages as process-event wakes |
+| `fm-telegram-send.sh`    | Send one text, photo, or document to the captain's Telegram chat                    |
+| `fm-telegram-fetch.sh`   | Download the bytes behind a captured Telegram photo or document's `file_id`         |

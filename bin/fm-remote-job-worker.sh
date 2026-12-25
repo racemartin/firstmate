@@ -144,7 +144,7 @@ worker_recover_quarantine() { # <account-home>
 }
 
 worker_acquire_lock() {
-  local account_home=$1 attempt=0
+  local account_home=$1 attempt=0 entry
   while [ "$attempt" -lt 150 ]; do
     if (umask 077; mkdir "$WORKER_LOCK") 2>/dev/null; then
       WORKER_LOCK_HELD=1
@@ -162,8 +162,20 @@ worker_acquire_lock() {
       sleep 0.1
       continue
     fi
-    [ ! -L "$WORKER_LOCK/pid" ] && [ ! -L "$WORKER_LOCK/start" ] && [ ! -L "$WORKER_LOCK/command" ] || return 1
-    rm -f -- "$WORKER_LOCK/pid" "$WORKER_LOCK/start" "$WORKER_LOCK/command" || return 1
+    # The owner is confirmed stale past this point, so every remaining entry -
+    # the named pid/start/command records and any orphaned mktemp artifact a
+    # predecessor left mid-write (e.g. a .quarantine.XXXXXX or .pid.XXXXXX
+    # temp file from worker_publish_quarantine/worker_publish_lock_owner,
+    # abandoned when that process was killed between creating it and renaming
+    # it into place) - is debris from a dead worker and safe to clear before
+    # reclaiming the directory. Sweeping only the three named files leaves an
+    # unrecognized temp file behind forever, which wedges rmdir below on every
+    # future start with no way to recover.
+    for entry in "$WORKER_LOCK"/* "$WORKER_LOCK"/.[!.]* "$WORKER_LOCK"/..?*; do
+      [ -e "$entry" ] || [ -L "$entry" ] || continue
+      [ -f "$entry" ] && [ ! -L "$entry" ] || return 1
+      rm -f -- "$entry" || return 1
+    done
     rmdir "$WORKER_LOCK" || return 1
   done
   return 1

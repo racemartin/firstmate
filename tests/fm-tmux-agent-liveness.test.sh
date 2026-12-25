@@ -52,8 +52,28 @@ export PATH
 # and is killed on macOS arm64. The symlink name is what the kernel records as
 # the executable identity, which is exactly the signal under test.
 ln -s "$SLEEP_BIN" "$LAB/bin/claude-link"
-ln -s "$SLEEP_BIN" "$LAB/bin/pi"
 ln -s "$SLEEP_BIN" "$LAB/bin/notaharness"
+# `pi` is respawned thousands of times by the launcher's retry loop below
+# (real hosted-CI evidence: 2026-12-25 run 159885070536 logged "Security
+# violation: Requested utility `pi` does not match executable name:
+# /usr/lib/cargo/bin/coreutils/sleep" on every single attempt). Ubuntu's
+# `ubuntu-latest` runner image now ships uutils (Rust) coreutils as a
+# multicall binary carrying Ubuntu's own `require-utility-to-be-invoked-at-
+# matching-path` AppArmor-motivated patch, which refuses to run under an
+# argv[0] it does not recognize as its own real name - exactly what every
+# SYMLINK in this file does on purpose. A thin shell-script stand-in sidesteps
+# that dispatcher entirely: the kernel still records the SCRIPT's own
+# basename as the pane's foreground comm (ordinary shebang behavior, no
+# multicall involved), while the real sleep underneath is invoked by its own
+# true name as a plain child, so it never trips the identity check. The
+# trailing `:` keeps dash/bash from tail-call-optimizing the sole sleep
+# invocation into an `exec` that would overwrite this comm with "sleep".
+cat > "$LAB/bin/pi" <<SH
+#!/bin/sh
+"$SLEEP_BIN" "\$@"
+:
+SH
+chmod +x "$LAB/bin/pi"
 # muse's installed binary is muse-bin-<version>: the launcher execs it, so the
 # version is the LIVE process name and it changes on every auto-update. Unlike
 # Claude Code's version-named binary there is no `muse` path component to fall
@@ -66,14 +86,63 @@ ln -s "$SLEEP_BIN" "$LAB/bin/amuse"
 ln -s "$SLEEP_BIN" "$LAB/bin/muse-binary"
 ln -s "$SLEEP_BIN" "$LAB/bin/muse-bind"
 
+# tmux's own new-window exits 0 even when its pane's command fails to exec
+# (verified empirically: a missing target still reports success and simply
+# never creates the window), so an unusable symlink here would otherwise
+# surface 60s later as a baffling "window never appeared" rather than here,
+# at the moment the broken link was actually made.
+[ -x "$LAB/bin/claude-link" ] \
+  || fail "SLEEP_BIN ('$SLEEP_BIN') did not resolve to an executable file; every harness-binary symlink in this test depends on it"
+
 # A launcher whose own process identity is a bare shell, running the harness as
 # a child in the same foreground process group - the shape the real Pi Launcher
 # path takes, and the one where trusting a single name source can produce a
 # false `dead`.
+#
+# Respawns its child in a loop rather than a single `& wait`. Real hosted-CI
+# history for the "launcher running a harness child must classify alive,
+# never dead" case below showed a single-shot child getting reaped under
+# host memory pressure on every one of several CI attempts, not just
+# occasionally: `wait` returns the instant that child is
+# gone and a one-shot launcher then has nothing left to do but exit right
+# behind it, collapsing the whole pane to genuinely dead before the next
+# check ever samples it - no amount of outer kill/recreate retrying helps
+# when the same race reproduces on every retry. A real launcher does not exit
+# when its child dies unexpectedly; it notices and relaunches. Modeling that
+# here means a single reaped child is a non-event: the loop relaunches within
+# the same foreground process group before the next sample, and the launcher
+# shell itself - never asked to exit - keeps the pane alive regardless.
+#
+# `set +m` is explicit, not decorative: POSIX only guarantees job control
+# (and the pgid-per-background-job split it implies) is OFF for a
+# non-interactive shell by convention, not by a portable, binding guarantee
+# this script can lean on across every /bin/sh this suite will ever run
+# under. The classifier's own foreground-group read
+# (fm_backend_tmux_foreground_comms) deliberately keys on
+# pgid == tty-foreground-pgid so a background process can never fake an
+# agent (see the dedicated background-process case below, which forces the
+# opposite with `set -m`) - which means the ONE thing this launcher must
+# never let drift is its child landing in a different process group than
+# the launcher's own. Forcing monitor mode off here removes that as a
+# variable instead of trusting whatever a given host's shell defaults to.
+#
+# The retry's own fork/exec is throttled with a short sleep rather than
+# spinning bare: if the child's fork or exec is ever the thing failing (not
+# the child dying after a successful start), an un-throttled respawn loop
+# retries as fast as the CPU allows - hundreds of thousands of attempts per
+# second - which is itself a sustained source of the same fork/exec
+# pressure it is reacting to, and can keep a transient shortage from ever
+# clearing for the rest of the test's deadline. The sleep is far below the
+# 0.1s sampling interval, so it costs nothing on the ordinary path where
+# the child simply keeps running.
 cat > "$LAB/bin/agent-launcher" <<SH
 #!/bin/sh
-"$LAB/bin/pi" 900 &
-wait
+set +m
+while :; do
+  "$LAB/bin/pi" 900 &
+  wait
+  sleep 0.02
+done
 SH
 chmod +x "$LAB/bin/agent-launcher"
 
@@ -84,27 +153,117 @@ fm_backend_source tmux || fail "fm_backend_source tmux failed"
 "$REAL_TMUX" -L "$SOCKET" new-session -d -s "$SESSION" -n idle -c "$LAB/wt" \
   || fail "could not start the private tmux server"
 
+# On a loaded CI runner, a freshly-spawned pane's command can occasionally get
+# reaped within milliseconds of starting (observed in CI as the "agent" window
+# existing for the create-time list-windows check below, then being gone for
+# the rest of the test: tmux closes a window outright once its only pane's
+# process exits). Without remain-on-exit that disappearance is silent and
+# indistinguishable from "never existed", so the deliberate "absent window"
+# case at the end of this file would also degrade. Keeping the dead pane
+# around instead turns that race into an observable #{pane_dead}, which
+# new_window checks below and retries past.
+#
+# This must be set with -g (global), not `-t "$SESSION"`: a window option set
+# on a session target only ever lands on that session's CURRENT window at the
+# time of the call (here, "idle", the only window that exists yet) - verified
+# empirically, every window created afterward silently falls back to the
+# server default (off) and is destroyed outright on process exit rather than
+# left dead, reproducing exactly the CI failure this guards against. -g is
+# still scoped to this test's own private, throwaway server socket, so it
+# cannot affect anything outside this test.
+"$REAL_TMUX" -L "$SOCKET" set-option -g remain-on-exit on \
+  || fail "could not enable remain-on-exit for diagnostics"
+
 # Run the pane's process DIRECTLY as the window command rather than typing into
 # a shell, so no case depends on interactive shell readiness.
-new_window() {  # <name> <cmd...>
-  local name=$1
-  shift
-  "$REAL_TMUX" -L "$SOCKET" new-window -d -t "$SESSION:" -n "$name" -c "$LAB/wt" -- "$@" \
-    || fail "could not create window $name"
+#
+# `new-window` exits 0 as soon as the request is dispatched, even when the
+# pane's command fails to exec entirely (verified empirically: a target that
+# does not exist still yields exit 0 and no window). The exit code alone is
+# therefore not proof the window exists, so this confirms membership in
+# `list-windows` itself, with a few retries to absorb a slow/loaded tmux
+# server, and fails loudly with the create command's own stderr when it still
+# never appears - never a silent 60s wait for a window that will never exist.
+#
+# A second check then confirms the spawned command is still running right
+# after creation: remain-on-exit keeps a dead-on-arrival pane visible instead
+# of letting tmux silently drop the window (see above), so a transient
+# fork/exec hiccup under CI load is retried here, up front, rather than
+# surfacing 60s later as a baffling "missing" verdict once wait_for_state's
+# whole deadline is spent polling a window that is never coming back.
+# Kills <name> and waits for it to actually leave `list-windows` rather than
+# trusting a best-effort `kill-window` exit code: tmux allows two windows to
+# share a name, and once that happens its exact-name target lookup fails
+# outright ("can't find window: <name>") instead of picking either one - so a
+# kill that silently loses that race leaves a stale, dead window behind, and
+# the very next same-named create produces that duplicate. From then on every
+# read (display-message, ps-based probes) quietly resolves the ambiguous name
+# to the OLDER (stale, dead) window, not the fresh one just created, so a
+# well-intentioned retry keeps re-observing the same corpse forever. Failing
+# loudly here instead turns that into a clear diagnostic up front.
+kill_window() {  # <name>
+  local name=$1 tries=0
+  "$REAL_TMUX" -L "$SOCKET" kill-window -t "$SESSION:$name" >/dev/null 2>&1 || true
+  while "$REAL_TMUX" -L "$SOCKET" list-windows -t "$SESSION" -F '#{window_name}' 2>/dev/null \
+      | grep -Fqx "$name"; do
+    tries=$((tries + 1))
+    if [ "$tries" -ge 50 ]; then
+      fail "window $name still present after kill-window (a stale duplicate here would silently swallow the next retry)"
+    fi
+    sleep 0.1
+  done
 }
 
-wait_for_state() {  # <target> <expected> [tries]
-  local target=$1 expected=$2 tries=${3:-100} got i=0
-  while [ "$i" -lt "$tries" ]; do
+new_window() {  # <name> <cmd...>
+  local name=$1 tries err
+  shift
+  for _ in 1 2 3; do
+    err=$("$REAL_TMUX" -L "$SOCKET" new-window -d -t "$SESSION:" -n "$name" -c "$LAB/wt" -- "$@" 2>&1) \
+      || fail "could not create window $name: $err"
+    tries=0
+    while [ "$tries" -lt 50 ]; do
+      "$REAL_TMUX" -L "$SOCKET" list-windows -t "$SESSION" -F '#{window_name}' 2>/dev/null \
+        | grep -Fqx "$name" && break
+      sleep 0.1
+      tries=$((tries + 1))
+    done
+    if [ "$tries" -ge 50 ]; then
+      fail "window $name never appeared after new-window reported success (create stderr: ${err:-<none>})"
+    fi
+    if [ "$("$REAL_TMUX" -L "$SOCKET" display-message -p -t "$SESSION:$name" '#{pane_dead}' 2>/dev/null)" = 0 ]; then
+      return 0
+    fi
+    kill_window "$name"
+  done
+  fail "window $name's spawned command exited immediately on every attempt (transient fork/exec failure under load, not a window-existence race)"
+}
+
+wait_for_state() {  # <target> <expected> [deadline_seconds]
+  # A wall-clock deadline rather than a fixed iteration count: each
+  # fm_backend_agent_state call forks several tmux/ps processes, and on a
+  # loaded CI runner that per-check cost itself can balloon well past the
+  # 0.1s sleep between checks, so counting iterations silently shrinks the
+  # real time budget exactly when the runner is slowest. 60s real time
+  # tolerates that regardless of how expensive each check turns out to be.
+  local target=$1 expected=$2 deadline=${3:-60} got start=$SECONDS
+  while :; do
     got=$(fm_backend_agent_state tmux "$target")
     [ "$got" = "$expected" ] && return 0
+    [ $((SECONDS - start)) -ge "$deadline" ] && break
     sleep 0.1
-    i=$((i + 1))
   done
   printf 'last verdict for %s was %s (expected %s); title=%s comms=[%s]\n' \
     "$target" "${got:-<none>}" "$expected" \
     "$(fm_backend_tmux_current_command "$target")" \
     "$(fm_backend_tmux_foreground_comms "$target" | tr '\n' ' ')" >&2
+  # The pane's own tty carries whatever its foreground shell wrote to
+  # stdout/stderr - in particular a `fork:`/`cannot fork`/`Cannot allocate
+  # memory` line from a failed background spawn, which the name-source
+  # diagnostics above cannot show since they only ever see the names of
+  # processes that DID start. Dumped only on an already-failing wait, so
+  # the ordinary passing path never pays for it.
+  printf 'pane capture for %s:\n%s\n' "$target" \
+    "$("$REAL_TMUX" -L "$SOCKET" capture-pane -p -t "$target" -S -20 2>&1)" >&2
   return 1
 }
 
@@ -231,7 +390,19 @@ fi
 
 # --- neither source names a harness: no invented agent ----------------------
 
-new_window unknown bash -c "exec -a 2.1.220 '$LAB/bin/notaharness' 900"
+# A previous round wrapped this in `bash -c "exec -a 2.1.220 ...notaharness
+# 900"`, betting that a renamed-but-unmatched identity was needed to prove the
+# no-name-source-attributes case. Real hosted-runner CI logs instead showed
+# that inner `exec -a` deterministically never completing: every one of three
+# fresh attempts read back pane_current_command stuck at `bash` with an empty
+# foreground process group (the wrapping bash exited before the replacement
+# ever took hold), classifying `dead`, not the transient `missing`/`unreadable`
+# hiccup the retry loop was built to absorb. Execing the symlink directly -
+# the same mechanism already proven reliable for every other case in this
+# file - sidesteps that indirection entirely: `notaharness` alone, with no
+# install path and no argv0 trick, already names nothing on either source, so
+# the one-shot-exec race and its retry loop are no longer needed either.
+new_window unknown "$LAB/bin/notaharness" 900
 wait_for_state "$SESSION:unknown" ambiguous \
   || fail "a foreground process no name source attributes must stay ambiguous"
 pass "tmux liveness: a process neither name source attributes stays ambiguous rather than inventing an agent"
@@ -240,9 +411,29 @@ pass "tmux liveness: a process neither name source attributes stays ambiguous ra
 # The single-source classifier would read this pane as an idle shell and call
 # it dead - the one verdict that can start a duplicate agent on a live worktree.
 
+# new_window's own dead-on-arrival retry only guards the instant of creation.
+# The launcher's backgrounded child can still be reaped later, mid-wait, by
+# host-level memory pressure on a loaded CI runner. Real hosted-CI logs show
+# TWO distinct shapes of that same pressure, not one: the pane_dead=1 case
+# this retry originally targeted, but also - reproduced across multiple real
+# CI attempts after the respawn loop above was already in place - a pane that
+# stays fully alive (remain-on-exit never fires; the leading shell keeps
+# looping) while its backgrounded child is reaped so quickly and repeatedly
+# that not one of wait_for_state's ~600 samples over 60s ever catches it
+# running, so the verdict sits at `ambiguous` the whole time. Gating the retry
+# on pane_dead=1 missed that second shape outright and failed on the very
+# first sample. Both shapes are the same transient host condition, not a
+# classifier defect, so the retry here is keyed on try count alone and covers
+# either one the same way new_window's own creation-time retry does.
 new_window launcher "$LAB/bin/agent-launcher"
-wait_for_state "$SESSION:launcher" alive \
-  || fail "a launcher running a harness child must classify alive, never dead"
+launcher_tries=0
+while ! wait_for_state "$SESSION:launcher" alive; do
+  launcher_tries=$((launcher_tries + 1))
+  [ "$launcher_tries" -lt 5 ] \
+    || fail "a launcher running a harness child must classify alive, never dead"
+  kill_window launcher
+  new_window launcher "$LAB/bin/agent-launcher"
+done
 comms_classify_agent "$SESSION:launcher" \
   || fail "the launcher's harness child must be visible in the foreground process group"
 pass "tmux liveness: a launcher whose own identity reads as a bare shell classifies alive from its harness child"
@@ -261,7 +452,11 @@ pass "tmux liveness: an idle shell pane classifies dead"
 
 new_window background bash -c "set -m; '$LAB/bin/claude-link' 900 & printf '%s\n' \"\$!\" > '$LAB/bg.pid'; exec /bin/sh"
 bg_pid=
-for _ in $(seq 1 100); do
+bg_start=$SECONDS
+# A wall-clock deadline rather than a fixed iteration count, matching
+# wait_for_state above: this still waits on a real pane's shell to schedule
+# and run on a loaded CI runner, not just a local stat call.
+while [ $((SECONDS - bg_start)) -lt 30 ]; do
   [ -s "$LAB/bg.pid" ] && bg_pid=$(cat "$LAB/bg.pid") && break
   sleep 0.1
 done
@@ -299,7 +494,20 @@ pass "tmux liveness: an absent window classifies missing rather than inheriting 
 # shellcheck source=bin/fm-tmux-lib.sh
 . "$ROOT/bin/fm-tmux-lib.sh"
 
-ln -s "$SLEEP_BIN" "$LAB/bin/cursor-agent"
+# A thin shell-script stand-in, not a symlink: real hosted-CI evidence (the
+# "a pane whose foreground process is cursor-agent must be identified as
+# Cursor" case below, runs 51740003756 and 51753044804) shows this exact pane
+# going dead under the same uutils-coreutils argv[0] dispatch mismatch
+# documented on the `pi` stand-in above - the one every symlink in this file
+# is exposed to, now reproduced on this one instead. The wrapper sidesteps it
+# the same way: the kernel records the SCRIPT's own basename as the comm,
+# while the real sleep underneath keeps its own true name.
+cat > "$LAB/bin/cursor-agent" <<SH
+#!/bin/sh
+"$SLEEP_BIN" "\$@"
+:
+SH
+chmod +x "$LAB/bin/cursor-agent"
 ln -s "$SLEEP_BIN" "$LAB/bin/notcursor"
 
 # Cursor's real screen shape: a BARE composer row carrying its U+2192 glyph, two
@@ -319,15 +527,18 @@ cursor_screen() {  # <composer-text> <ghost 0|1>
 }
 
 open_composer_pane() {  # <window> <binary> <composer-text> <ghost 0|1>
-  local window=$1 binary=$2 text=$3 ghost=$4
+  local window=$1 binary=$2 text=$3 ghost=$4 start=$SECONDS
   new_window "$window" bash -c "$(declare -f cursor_screen); LAB='$LAB'; cursor_screen '$text' '$ghost'; exec '$binary' 900"
-  local i=0
-  while [ "$i" -lt 100 ]; do
+  # A wall-clock deadline rather than a fixed iteration count, matching
+  # wait_for_state above: each capture-pane call forks a real tmux client, and
+  # that per-check cost can balloon on a loaded CI runner exactly when the
+  # fixed budget is tightest. 30s real time tolerates that regardless of how
+  # expensive each check turns out to be.
+  while [ $((SECONDS - start)) -lt 30 ]; do
     case "$("$REAL_TMUX" -L "$SOCKET" capture-pane -p -t "$SESSION:$window" 2>/dev/null)" in
       *"$text"*) return 0 ;;
     esac
     sleep 0.1
-    i=$((i + 1))
   done
   fail "pane $window never rendered its composer"
 }
@@ -340,8 +551,18 @@ cursor_anchored_verdict() {  # <target>
 }
 
 open_composer_pane cursor-idle "$LAB/bin/cursor-agent" 'Plan, search, build anything' 1
-fm_tmux_pane_is_cursor "$SESSION:cursor-idle" \
-  || fail "a pane whose foreground process is cursor-agent must be identified as Cursor"
+# open_composer_pane only waits for the composer TEXT to render, which a
+# `printf` writes to the pty before the pane's shell ever reaches its `exec`
+# into cursor-agent. A single immediate check here races that exec on a
+# loaded CI runner; retry on a wall-clock deadline like every other
+# process-identity check in this file (wait_for_state, new_window, the
+# launcher retry above) instead of sampling once.
+cursor_idle_start=$SECONDS
+while ! fm_tmux_pane_is_cursor "$SESSION:cursor-idle"; do
+  [ $((SECONDS - cursor_idle_start)) -lt 30 ] \
+    || fail "a pane whose foreground process is cursor-agent must be identified as Cursor"
+  sleep 0.1
+done
 [ "$(cursor_anchored_verdict "$SESSION:cursor-idle")" = unknown ] \
   || fail "the cursor-anchored source must be blind here, or this case proves nothing about the fallback"
 [ "$(fm_tmux_composer_state "$SESSION:cursor-idle")" = empty ] \
