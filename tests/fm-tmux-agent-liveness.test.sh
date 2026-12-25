@@ -78,10 +78,26 @@ ln -s "$SLEEP_BIN" "$LAB/bin/muse-bind"
 # a child in the same foreground process group - the shape the real Pi Launcher
 # path takes, and the one where trusting a single name source can produce a
 # false `dead`.
+#
+# Respawns its child in a loop rather than a single `& wait`. Real hosted-CI
+# history for the "launcher running a harness child must classify alive,
+# never dead" case below showed a single-shot child getting reaped under
+# host memory pressure on every one of several CI attempts, not just
+# occasionally: `wait` returns the instant that child is
+# gone and a one-shot launcher then has nothing left to do but exit right
+# behind it, collapsing the whole pane to genuinely dead before the next
+# check ever samples it - no amount of outer kill/recreate retrying helps
+# when the same race reproduces on every retry. A real launcher does not exit
+# when its child dies unexpectedly; it notices and relaunches. Modeling that
+# here means a single reaped child is a non-event: the loop relaunches within
+# the same foreground process group before the next sample, and the launcher
+# shell itself - never asked to exit - keeps the pane alive regardless.
 cat > "$LAB/bin/agent-launcher" <<SH
 #!/bin/sh
-"$LAB/bin/pi" 900 &
-wait
+while :; do
+  "$LAB/bin/pi" 900 &
+  wait
+done
 SH
 chmod +x "$LAB/bin/agent-launcher"
 
