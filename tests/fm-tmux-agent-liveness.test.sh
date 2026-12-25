@@ -538,8 +538,18 @@ cursor_anchored_verdict() {  # <target>
 }
 
 open_composer_pane cursor-idle "$LAB/bin/cursor-agent" 'Plan, search, build anything' 1
-fm_tmux_pane_is_cursor "$SESSION:cursor-idle" \
-  || fail "a pane whose foreground process is cursor-agent must be identified as Cursor"
+# open_composer_pane only waits for the composer TEXT to render, which a
+# `printf` writes to the pty before the pane's shell ever reaches its `exec`
+# into cursor-agent. A single immediate check here races that exec on a
+# loaded CI runner; retry on a wall-clock deadline like every other
+# process-identity check in this file (wait_for_state, new_window, the
+# launcher retry above) instead of sampling once.
+cursor_idle_start=$SECONDS
+while ! fm_tmux_pane_is_cursor "$SESSION:cursor-idle"; do
+  [ $((SECONDS - cursor_idle_start)) -lt 30 ] \
+    || fail "a pane whose foreground process is cursor-agent must be identified as Cursor"
+  sleep 0.1
+done
 [ "$(cursor_anchored_verdict "$SESSION:cursor-idle")" = unknown ] \
   || fail "the cursor-anchored source must be blind here, or this case proves nothing about the fallback"
 [ "$(fm_tmux_composer_state "$SESSION:cursor-idle")" = empty ] \
