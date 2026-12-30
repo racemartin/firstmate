@@ -130,9 +130,13 @@ jobs:
     name: Behavior portable serial ${{ matrix.shard }}
     runs-on: ubuntu-latest
     # Measured whole remainder is ~19 min of serial work; the balanced shards
-    # are ~4.8 min each. Cap is a hang tripwire with roughly 3x margin, not the
-    # expected healthy end of the lane.
-    timeout-minutes: 15
+    # are ~4.8 min each. A 3x-margin cap (15 min) still measured a fully
+    # healthy, all-passing shard (shard 3, PR #2 run 51443849151) at 15m20s -
+    # ordinary CI-runner variance alone can exceed a tight multiple of the
+    # baseline with no script actually hanging. 25 min keeps this a genuine
+    # hang tripwire with real headroom, not the expected healthy end of the
+    # lane.
+    timeout-minutes: 25
     strategy:
       # Every shard reports so one failure never hides another shard's result.
       fail-fast: false
@@ -350,7 +354,14 @@ jobs:
   macos-stock-bash:
     name: Stock macOS Bash snapshot compatibility
     runs-on: macos-latest
-    timeout-minutes: 10
+    # 30, not 10: GitHub's hosted macOS runner pool (especially its arm64
+    # default) can take well over 10 minutes to assign a runner under
+    # capacity constraints ("The job was not acquired by Runner of type
+    # hosted even after multiple attempts"), and that queue wait counts
+    # against this budget before the job's own steps ever start. The actual
+    # steps below finish in a couple of minutes once a runner is assigned;
+    # this margin is queue-wait headroom, not a slower test suite.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
       - name: Run snapshot consumers with stock Bash
